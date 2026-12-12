@@ -50,7 +50,7 @@ object Brain {
     private val replyStrong = Regex("답장|보내 ?줘|전해 ?줘|전달해|톡 ?해 ?줘|문자 ?해 ?줘|카톡 ?해 ?줘")
     private val replyWeak = Regex("(라고|다고|냐고|자고) ?(해|말해|전해|보내)")
 
-    private class Draft(val to: String, val message: String, val time: Long, val number: String = "", val kakaoFirst: Boolean = false, val app: String = "")
+    private class Draft(val to: String, val message: String, val time: Long, val number: String = "", val kakaoFirst: Boolean = false, val target: NotifListener.Target? = null)
     // 초안과 "뭐라고 보낼까요?" 질문은 만든 대화(session)에 묶인다.
     // 다른 대화에서는 보이지 않고, 이미 끝난 대화의 늦은 대답은 새로 저장하지도, 남의 것을 지우지도 못한다.
     private var draftRaw: Draft? = null
@@ -348,7 +348,16 @@ object Brain {
             }
         }
         if (chosen != null && !(wantsSms && chosen.app != "문자" && spoken.isNotBlank())) {
-            draft = Draft(chosen.name, msg, System.currentTimeMillis(), app = chosen.app)
+            // 이름도 앱도 같은 대화가 둘 이상이면(동명이인 등) 어느 쪽인지 루나가 알 수 없다. 아무 데나 보내지 않고 직접 고르게 한다.
+            if (NotifListener.sameAppTwins(chosen.name, chosen.app)) {
+                draft = null
+                if (chosen.app == "카카오톡") {
+                    Actions.launch = Actions.kakaoIntent(msg)
+                    return "${chosen.name} 이름의 대화가 둘 이상이라 제가 고를 수 없어요. 카카오톡을 열게요. 보낼 방을 직접 골라 주세요. 내용은, $msg, 라고 적어 뒀어요."
+                }
+                return "${chosen.name} 이름의 대화가 둘 이상이라 제가 고를 수 없어요. 문자 앱에서 직접 보내 주세요."
+            }
+            draft = Draft(chosen.name, msg, System.currentTimeMillis(), target = chosen)
             return if (chosen.group) "${chosen.name} 단톡방에, $msg, 라고 보낼까요?" else "${chosen.name}에게, $msg, 라고 보낼까요?"
         }
         // 알림이 없는 상대
@@ -627,12 +636,13 @@ object Brain {
             return "문자 화면을 열게요. ${d.message}, 라고 적어 뒀으니 보내기 버튼만 눌러 주세요."
         }
         if (!Actions.beginSave()) return "취소했어요."
-        // 확인한 뒤에 그 이름의 알림이 다른 앱의 것으로 바뀌었으면 보내지 않는다
-        return if (NotifListener.send(ctx, d.to, d.message, d.app.ifBlank { null })) d.to + (if (d.to.endsWith("방")) "에" else "에게") + ", ${d.message}, 라고 보냈어요."
+        // 처음 고른 대화가 아니게 됐으면(같은 이름의 다른 대화 알림이 그사이에 옴) 보내지 않는다
+        val t0 = d.target ?: return "보내지 못했어요. 다시 말해 주세요."
+        if (NotifListener.sameAppTwins(d.to, t0.app)) return "${d.to} 이름의 대화가 둘 이상이라 보내지 않았어요. 카카오톡에서 방을 직접 골라 보내 주세요."
+        return if (NotifListener.send(ctx, d.to, d.message, t0)) d.to + (if (d.to.endsWith("방")) "에" else "에게") + ", ${d.message}, 라고 보냈어요."
         else "보내지 못했어요. ${d.to}의 알림이 사라져서 그래요. 새 메시지가 오면 다시 답장할 수 있어요."
     }
 
-    /** 설정에서 '보내기 전에 물어보기'를 꺼 두었으면, 초안이 만들어지자마자 보낸다. */
     /**
      * 설정에서 '보내기 전에 물어보기'를 꺼 두었을 때, 처음 한 말 그대로 바로 보내도 되는지 본다.
      * 알림 답장으로 실제 전송되는 경우는 엄격하게: 말에서 받는 사람 자리("○○한테")에 온 이름이
@@ -657,8 +667,11 @@ object Brain {
             if (NotifListener.mixed(hit[0].name)) return r
             if (q.contains("문자") && hit[0].app != "문자") return r
             if (Regex("카톡|카카오|톡으로|톡 ").containsMatchIn(q) && hit[0].app != "카카오톡") return r
+            // 초안을 만들 때 고른 대화와 지금 확인한 대화가 같아야 한다
+            val t0 = d.target
+            if (t0 == null || t0.app != hit[0].app || t0.group != hit[0].group || t0.cid != hit[0].cid) return r
             draft = null
-            return sendDraft(ctx, Draft(d.to, d.message, d.time, app = hit[0].app))
+            return sendDraft(ctx, d)
         }
         draft = null
         return sendDraft(ctx, d)

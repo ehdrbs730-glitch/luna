@@ -10,7 +10,8 @@ import android.service.notification.StatusBarNotification
 
 class NotifListener : NotificationListenerService() {
     /** 답장을 보낼 수 있는 대화 하나 */
-    class Target(val name: String, val app: String, val action: Notification.Action, val time: Long, val group: Boolean = false)
+    /** cid: 그 대화를 가리키는 표시(대화 바로가기 ID, 없으면 알림의 tag·id). 이름이 같은 다른 대화를 구분하는 데 쓴다. */
+    class Target(val name: String, val app: String, val action: Notification.Action, val time: Long, val group: Boolean = false, val cid: String = "")
 
     private class Parsed(val app: String, val room: String, val sender: String, val body: String, val isKakao: Boolean, val isGroup: Boolean, val key: String)
 
@@ -35,13 +36,24 @@ class NotifListener : NotificationListenerService() {
         /** 검사용: 실제 전송 대신 불린다 (앱에서는 항상 null) */
         @Volatile var sendHook: ((Target, String) -> Boolean)? = null
 
-        /** 이름마다, 그 이름으로 온 알림의 종류(앱·단톡 여부)들. 둘 이상이면 같은 이름의 다른 대화가 섞인 것이다. */
-        private val kinds = HashMap<String, HashSet<String>>()
-        fun mixed(name: String): Boolean = synchronized(targets) { (kinds[name]?.size ?: 0) > 1 }
+        /** 이름마다, 최근 하루 동안 그 이름으로 온 대화들(앱·단톡 여부·대화 표시)과 마지막으로 본 시각 */
+        private val kinds = HashMap<String, HashMap<String, Long>>()
+        private fun sig(t: Target) = t.app + "|" + t.group + "|" + t.cid
+        private fun live(name: String): List<String> {
+            val now = System.currentTimeMillis()
+            return kinds[name]?.filter { now - it.value < 86_400_000L }?.keys?.toList() ?: emptyList()
+        }
+        /** 같은 이름으로 서로 다른 대화(다른 앱, 다른 방, 다른 사람)가 섞여 온 적이 있는지 */
+        fun mixed(name: String): Boolean = synchronized(targets) { live(name).size > 1 }
+        /** 같은 이름이면서 앱도 같은 대화가 둘 이상인지 (동명이인의 개인톡 등). 이때는 루나가 고를 수 없다. */
+        fun sameAppTwins(name: String, app: String): Boolean = synchronized(targets) { live(name).count { it.startsWith("$app|") } > 1 }
+
+        fun cidOf(sbn: StatusBarNotification): String =
+            try { sbn.notification.shortcutId } catch (e: Throwable) { null } ?: ((sbn.tag ?: "") + "#" + sbn.id)
 
         fun remember(t: Target) {
             synchronized(targets) {
-                kinds.getOrPut(t.name) { HashSet() }.add(t.app + "|" + t.group)
+                kinds.getOrPut(t.name) { HashMap() }[sig(t)] = System.currentTimeMillis()
                 if (kinds.size > 200) kinds.clear()
                 targets.remove(t.name)
                 targets[t.name] = t
@@ -56,9 +68,17 @@ class NotifListener : NotificationListenerService() {
         }
 
         /** name 대화에 text를 보낸다. 성공하면 true. */
-        fun send(ctx: Context, name: String, text: String, expectApp: String? = null): Boolean {
+        /**
+         * name 대화에 text를 보낸다. 성공하면 true.
+         * expect가 있으면, 지금 그 이름에 걸린 대화가 처음 고른 것과 같은 대화(앱·단톡 여부·대화 표시)일 때만 보낸다.
+         * 같은 대화에서 새 메시지가 와서 알림이 갱신된 것은 괜찮다.
+         */
+        fun send(ctx: Context, name: String, text: String, expect: Target? = null): Boolean {
             val t = synchronized(targets) { targets[name] } ?: return false
-            if (expectApp != null && t.app != expectApp) { Store.log(ctx, "❌ 보내지 않음 · ${t.name}의 알림이 다른 앱 것으로 바뀜"); return false }
+            if (expect != null && (t.app != expect.app || t.group != expect.group || t.cid != expect.cid)) {
+                Store.log(ctx, "❌ 보내지 않음 · ${t.name} 이름의 알림이 다른 대화의 것으로 바뀜")
+                return false
+            }
             sendHook?.let { return it(t, text) }
             val ris = t.action.remoteInputs ?: return false
             return try {
@@ -121,7 +141,7 @@ class NotifListener : NotificationListenerService() {
             try {
                 val p = parse(sbn) ?: continue
                 val a = replyAction(sbn.notification) ?: continue
-                remember(Target(p.room, p.app, a, sbn.postTime, p.isGroup))
+                remember(Target(p.room, p.app, a, sbn.postTime, p.isGroup, cidOf(sbn)))
             } catch (e: Exception) { }
         }
     }
@@ -213,7 +233,7 @@ class NotifListener : NotificationListenerService() {
         val p = parse(sbn) ?: return
         if (isMine(p.room, p.body)) return
         val a = replyAction(sbn.notification)
-        if (a != null) remember(Target(p.room, p.app, a, System.currentTimeMillis(), p.isGroup))
+        if (a != null) remember(Target(p.room, p.app, a, System.currentTimeMillis(), p.isGroup, cidOf(sbn)))
 
         val m = Store.Msg(System.currentTimeMillis(), p.app, p.room, p.sender, p.body, p.key)
         if (!Store.addMsg(this, m)) return

@@ -9,8 +9,8 @@ android {
         applicationId = "com.luna.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 17
-        versionName = "0.8.2"
+        versionCode = 18
+        versionName = "0.9"
     }
     signingConfigs {
         getByName("debug") {

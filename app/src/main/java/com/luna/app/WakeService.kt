@@ -199,7 +199,8 @@ class WakeService : Service() {
         return try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             // 음악이나 영상이 나오는 동안에는 듣지 않는다 (인식기가 소리를 끊거나 줄이는 것을 막는다)
-            if (am.isMusicActive) return true
+            // 설정에서 '노래가 나올 때도 듣기'를 켜 두면 계속 듣는다
+            if (am.isMusicActive && !Prefs(this).wakeOnMusic) return true
             val m = am.mode
             m == AudioManager.MODE_IN_CALL || m == AudioManager.MODE_IN_COMMUNICATION || m == AudioManager.MODE_RINGTONE
         } catch (e: Exception) { false }
@@ -265,7 +266,9 @@ class WakeService : Service() {
             (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
                 !(getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager).isKeyguardLocked
         } catch (e: Exception) { false }
-        if (inUse && !ListenActivity.alive) { startTalk(); return }
+        // 화면이 꺼져 있거나 잠겨 있어도 똑같이 말로 듣고 말로 대답한다 (화면을 볼 필요가 없게)
+        if (!ListenActivity.alive) { startTalk(); return }
+        if (inUse) Store.log(this, "👂 듣기 화면이 떠 있어서 그 화면으로 받아요")
         val i = Intent(this, ListenActivity::class.java)
         i.flags = Intent.FLAG_ACTIVITY_NEW_TASK
         // 화면이 꺼져 있거나 잠겨 있으면 전체 화면 알림이 듣기 화면을 바로 띄운다.
@@ -332,13 +335,23 @@ class WakeService : Service() {
         halt()
         talkRounds = 0
         Speaker.init(this)
-        try { android.media.ToneGenerator(AudioManager.STREAM_MUSIC, 70).startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 150) } catch (e: Exception) { }
         talkNote("🌙 네, 말씀하세요", "듣고 있어요. 그냥 말하면 돼요.", null)
         talk = 1
         talkAt = System.currentTimeMillis()
         val g = talkGen
-        main.postDelayed({ if (talk == 1 && g == talkGen) cmdListen() }, 350)
+        // 노래나 영상이 나오고 있으면 잠깐 멈추게 한다 (대화가 끝나면 돌려준다)
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val fr = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_ASSISTANT).setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .build()
+            am.requestAudioFocus(fr)
+            focusReq = fr
+        } catch (e: Exception) { }
+        // 들었다는 것을 소리로 알린다: "네" 하고 말한 뒤에 듣기 시작한다
+        Speaker.say("네", this, { if (talk == 1 && g == talkGen) { talkAt = System.currentTimeMillis(); cmdListen() } }, { if (g == talkGen) endTalk(true) })
     }
+    private var focusReq: android.media.AudioFocusRequest? = null
 
     private fun cmdListen() {
         if (talk != 1) return
@@ -364,6 +377,8 @@ class WakeService : Service() {
         Actions.dropDelete()          // 대화가 끝나면 물어 둔 삭제도 버린다
         gate?.cancel(); gate = null       // 아직 저장을 시작하지 않은 요청은 저장하지 못하게 막는다
         talk = 0
+        try { focusReq?.let { (getSystemService(Context.AUDIO_SERVICE) as AudioManager).abandonAudioFocusRequest(it) } } catch (e: Exception) { }
+        focusReq = null
         stopBarge()
         try { cmdSr?.destroy() } catch (e: Exception) { }
         cmdSr = null
@@ -404,6 +419,20 @@ class WakeService : Service() {
                 } catch (e: Exception) { true }
                 // 열 화면이 있을 때: '다른 앱 위에 표시'가 켜져 있으면 말이 끝난 뒤 바로 열고, 아니면 누르는 알림 하나만 남긴다 (두 번 열리지 않게)
                 val direct = li != null && canOpen
+                // 잠겨 있을 때: 듣기 화면을 잠금 화면 위에 띄워서 말하고, 잠금을 풀면 바로 열리게 넘긴다
+                if (li != null && canOpen && !isAlarm && locked()) {
+                    val open = Intent(li)
+                    if (fb != null) open.putExtra("luna_fallback", fb)
+                    val h = Intent(this, ListenActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra("say", "$a 잠금을 풀면 바로 열려요.").putExtra("open", open)
+                    endTalk(true)
+                    try { startActivity(h); Store.log(this, "↗️ 잠금 화면에서 듣기 화면으로 넘김"); return@post } catch (e: Exception) {
+                        Store.log(this, "⚠️ 듣기 화면을 열지 못함 · " + e.javaClass.simpleName)
+                        if (notesOn) talkNote("🌙 눌러서 열기", a, Intent(li))
+                        Speaker.say("$a 잠금을 풀고 알림을 누르면 열려요.", this)
+                        return@post
+                    }
+                }
                 var say = a
                 if (li != null && !direct) {
                     if (notesOn) { talkNote("🌙 눌러서 열기", a, Intent(li), true); say = "$a 위에 뜬 알림을 누르면 열려요." }
@@ -528,8 +557,16 @@ class WakeService : Service() {
                 main.postDelayed({ if (talk == 1 && g == talkGen) cmdListen() }, 500)
                 return
             }
+            // 부르고 나서 아무 말도 못 들었으면 조용히 끝내지 않고 알려 준다
+            val first = talkRounds == 0
             endTalk(true)
+            if (first && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) Speaker.say("못 들었어요. 다시 불러 주세요.", this@WakeService)
         }
+    }
+
+    /** 한 번 듣기가 끝나면 다음 확인 시각(0.7초)을 기다리지 않고 곧바로 다시 듣는다. 듣지 않는 빈틈이 길면 부르는 말을 놓친다. */
+    private val kick = Runnable {
+        try { if (running && talk == 0 && !listening && System.currentTimeMillis() >= nextAt && !blocked()) listen() } catch (e: Exception) { }
     }
 
     private val listener = object : RecognitionListener {
@@ -546,13 +583,14 @@ class WakeService : Service() {
             fails = 0
             nextAt = System.currentTimeMillis() + 150
             heard(results)
+            main.postDelayed(kick, 170)
         }
         override fun onError(error: Int) {
             if (!listening) return
             listening = false
             val now = System.currentTimeMillis()
             when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> { fails = 0; nextAt = now + 200 }
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> { fails = 0; nextAt = now + 150; main.postDelayed(kick, 170) }
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> { Store.log(this@WakeService, "⚠️ 헤이 루나 · 마이크 권한이 없어요"); stopSelf() }
                 else -> {
                     drop()

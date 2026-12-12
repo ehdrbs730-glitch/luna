@@ -57,7 +57,7 @@ class MainActivity : Activity() {
         val pr = Prefs(this)
         screen {
             label("🌙 " + pr.lunaName, 34f, C.TEXT, true)
-            label("버전 0.8.2 · 말로 부르는 내 비서", 14f, C.DIM)
+            label("버전 0.9 · 말로 부르는 내 비서", 14f, C.DIM)
             btn("🎙️ " + pr.lunaName + " 부르기", true) { startActivity(Intent(this@MainActivity, ListenActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             btn("⚙️ 설정 (키 · 목소리 · 알림)") { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
 

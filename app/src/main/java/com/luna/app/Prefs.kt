@@ -82,13 +82,28 @@ class Prefs(ctx: Context) {
         set(v) = p.edit().putString("pcMac", v.trim()).apply()
     /** 알람을 삼성 시계 앱에도 등록할지 */
     var clockAlarm: Boolean
-        get() = p.getBoolean("clockAlarm", true)
+        get() = p.getBoolean("clockAlarm", false)
         set(v) = p.edit().putBoolean("clockAlarm", v).apply()
     /** 예전 판이 따로 적어 두던 시계 앱 알람 표시 (읽기만 한다. 지금은 알람 자체에 적는다) */
     fun oldClockIds(): Set<String> = p.getStringSet("clockIds", emptySet()) ?: emptySet()
     var bargeIn: Boolean
         get() = p.getBoolean("bargeIn", true)
         set(v) = p.edit().putBoolean("bargeIn", v).apply()
+    /** 노래나 영상이 나오는 중에도 부르는 말을 들을지 */
+    var wakeOnMusic: Boolean
+        get() = p.getBoolean("wakeOnMusic", true)
+        set(v) = p.edit().putBoolean("wakeOnMusic", v).apply()
+    /** 메시지를 보내기 전에 "~라고 보낼까요?" 하고 물어볼지 */
+    var sendAsk: Boolean
+        get() = p.getBoolean("sendAsk", false)
+        set(v) = p.edit().putBoolean("sendAsk", v).apply()
+    /** "집으로 가자", "회사로 안내해 줘"에 쓸 주소 (휴대폰 안에만 저장) */
+    var homeAddr: String
+        get() = p.getString("homeAddr", "") ?: ""
+        set(v) = p.edit().putString("homeAddr", v.trim()).apply()
+    var workAddr: String
+        get() = p.getString("workAddr", "") ?: ""
+        set(v) = p.edit().putString("workAddr", v.trim()).apply()
     var wakeOn: Boolean
         get() = p.getBoolean("wakeOn", false)
         set(v) = p.edit().putBoolean("wakeOn", v).apply()

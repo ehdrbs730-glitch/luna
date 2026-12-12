@@ -367,6 +367,8 @@ object Actions {
         }
         val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
         i.putExtra(SearchManager.QUERY, what)
+        // 음악 앱이 이 요청을 못 받으면 유튜브 검색으로 연다
+        i.putExtra("luna_fallback", "https://www.youtube.com/results?search_query=" + Uri.encode(what))
         i.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
         val yt = "com.google.android.apps.youtube.music"
         val installed = try { ctx.packageManager.getPackageInfo(yt, 0); true } catch (e: Exception) { false }
@@ -403,13 +405,24 @@ object Actions {
             cm.setTorchMode(id, on)
             torchOn = on
             if (on) "손전등을 켰어요." else "손전등을 껐어요."
-        } catch (e: Exception) { "손전등을 켜지 못했어요." }
+        } catch (e: Exception) { if (on) "손전등을 켜지 못했어요." else "손전등을 끄지 못했어요." }
     }
 
     // ---------- 길 안내 · 앱 열기 ----------
 
-    fun navigate(ctx: Context, dest: String): String {
-        if (dest.isBlank()) return "어디로 안내할지 못 알아들었어요."
+    fun navigate(ctx: Context, dest0: String): String {
+        if (dest0.isBlank()) return "어디로 안내할지 못 알아들었어요."
+        // "집", "회사"는 설정에 적어 둔 주소로 바꾼다
+        var dest = dest0.trim()
+        var label = ""
+        val d0 = dest.replace(Regex("^우리 ?"), "").replace(" ", "")
+        if (d0 == "집" || d0 == "회사" || d0 == "사무실" || d0 == "직장") {
+            val home = d0 == "집"
+            val saved = if (home) Prefs(ctx).homeAddr else Prefs(ctx).workAddr
+            if (saved.isBlank()) return (if (home) "집" else "회사") + " 주소를 아직 몰라요. 루나 앱 설정의 집, 회사 주소 칸에 적어 주시면 다음부터 바로 안내할게요."
+            label = if (home) "집" else "회사"
+            dest = saved
+        }
         val tmap = try { ctx.packageManager.getPackageInfo("com.skt.tmap.ku", 0); true } catch (e: Exception) { false }
         val geo = "geo:0,0?q=" + Uri.encode(dest)
         // 목적지 좌표를 먼저 찾는다. 찾으면 목록에서 고를 필요 없이 바로 안내가 시작된다.
@@ -437,8 +450,9 @@ object Actions {
         i.putExtra("luna_fallback", geo)   // 못 열면 지도 앱으로 연다
         launch = i
         return when {
+            found && label.isNotBlank() -> "$label, 으로 길 안내를 시작할게요."
             found -> dest + (if (addr.isNotBlank()) ", $addr" else "") + ", 으로 길 안내를 시작할게요. 다른 곳이면 티맵에서 바꿔 주세요."
-            tmap -> "$dest, 위치를 정확히 찾지 못해서 티맵 검색 화면을 열게요. 목적지를 눌러 주세요."
+            tmap -> (label.ifBlank { dest }) + ", 위치를 정확히 찾지 못해서 티맵 검색 화면을 열게요. 목적지를 눌러 주세요."
             else -> "$dest, 지도를 열게요."
         }
     }
@@ -641,7 +655,8 @@ object Actions {
 
     // ---------- 상태 확인 ("알람 켜졌어?", "지금 무음이야?") ----------
 
-    @Volatile private var torchOn = false
+    @Volatile var torchOn = false
+        private set
 
     private fun ask(q: String) = Regex("켜졌|켜져|켜 ?있|꺼졌|꺼져|맞춰졌|맞춰져|맞췄|맞춰 ?놨|해 ?놨|해놓|돼 ?있|되어 ?있|됐어|됐나|됐니|있어|있나|있니|있지|인가|이야|야\\?|언제|몇|얼마|어때|상태|확인|맞아|울려\\?|울리나|연결").containsMatchIn(q)
 

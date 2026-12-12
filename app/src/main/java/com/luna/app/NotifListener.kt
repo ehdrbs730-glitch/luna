@@ -35,8 +35,14 @@ class NotifListener : NotificationListenerService() {
         /** 검사용: 실제 전송 대신 불린다 (앱에서는 항상 null) */
         @Volatile var sendHook: ((Target, String) -> Boolean)? = null
 
+        /** 이름마다, 그 이름으로 온 알림의 종류(앱·단톡 여부)들. 둘 이상이면 같은 이름의 다른 대화가 섞인 것이다. */
+        private val kinds = HashMap<String, HashSet<String>>()
+        fun mixed(name: String): Boolean = synchronized(targets) { (kinds[name]?.size ?: 0) > 1 }
+
         fun remember(t: Target) {
             synchronized(targets) {
+                kinds.getOrPut(t.name) { HashSet() }.add(t.app + "|" + t.group)
+                if (kinds.size > 200) kinds.clear()
                 targets.remove(t.name)
                 targets[t.name] = t
                 while (targets.size > 40) targets.remove(targets.keys.first())
@@ -50,8 +56,9 @@ class NotifListener : NotificationListenerService() {
         }
 
         /** name 대화에 text를 보낸다. 성공하면 true. */
-        fun send(ctx: Context, name: String, text: String): Boolean {
+        fun send(ctx: Context, name: String, text: String, expectApp: String? = null): Boolean {
             val t = synchronized(targets) { targets[name] } ?: return false
+            if (expectApp != null && t.app != expectApp) { Store.log(ctx, "❌ 보내지 않음 · ${t.name}의 알림이 다른 앱 것으로 바뀜"); return false }
             sendHook?.let { return it(t, text) }
             val ris = t.action.remoteInputs ?: return false
             return try {

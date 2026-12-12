@@ -50,21 +50,41 @@ object Brain {
     private val replyStrong = Regex("답장|보내 ?줘|전해 ?줘|전달해|톡 ?해 ?줘|문자 ?해 ?줘|카톡 ?해 ?줘")
     private val replyWeak = Regex("(라고|다고|냐고|자고) ?(해|말해|전해|보내)")
 
-    private class Draft(val to: String, val message: String, val time: Long, val number: String = "", val kakaoFirst: Boolean = false)
-    private var draft: Draft? = null
+    private class Draft(val to: String, val message: String, val time: Long, val number: String = "", val kakaoFirst: Boolean = false, val app: String = "")
+    // 초안과 "뭐라고 보낼까요?" 질문은 만든 대화(session)에 묶인다.
+    // 다른 대화에서는 보이지 않고, 이미 끝난 대화의 늦은 대답은 새로 저장하지도, 남의 것을 지우지도 못한다.
+    private var draftRaw: Draft? = null
+    private var draftSess = -1
+    private var draft: Draft?
+        get() = synchronized(session) { if (draftSess == session.get()) draftRaw else null }
+        set(v) = synchronized(session) {
+            val mine = mySess.get() ?: session.get()
+            if (v == null) { if (draftSess == mine) draftRaw = null }
+            else if (mine == session.get()) { draftRaw = v; draftSess = mine }
+        }
     private var askedAt = 0L
     /** "엄마한테 카톡 보내 줘"처럼 내용 없이 말했을 때, 다음 말을 내용으로 받는다 */
     private class AskTo(val name: String, val sms: Boolean, val time: Long)
-    private var askTo: AskTo? = null
+    private var askRaw: AskTo? = null
+    private var askSess = -1
+    private var askTo: AskTo?
+        get() = synchronized(session) { if (askSess == session.get()) askRaw else null }
+        set(v) = synchronized(session) {
+            val mine = mySess.get() ?: session.get()
+            if (v == null) { if (askSess == mine) askRaw = null }
+            else if (mine == session.get()) { askRaw = v; askSess = mine }
+        }
 
     /** 대화 번호. 대화가 시작·종료·취소될 때마다 바뀐다. */
     private val session = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 지금 이 스레드가 대답을 만들기 시작했을 때의 대화 번호 */
+    private val mySess = ThreadLocal<Int>()
 
     /**
      * 대화가 시작·종료·취소될 때 부른다. 물어 둔 "누구에게 뭐라고 보낼까요?"와 보내려던 초안을 함께 버려서,
      * 다음 대화의 말("7시 알람 맞춰 줘", "응")이 지난 대화의 메시지로 나가지 않게 한다.
      */
-    fun dropPending() { synchronized(session) { session.incrementAndGet(); draft = null; askTo = null } }
+    fun dropPending() { synchronized(session) { session.incrementAndGet(); draftRaw = null; askRaw = null; draftSess = -1; askSess = -1 } }
 
     private val listWord = Regex("메모|기억해 ?(줘|둬|놔)|할 ?일|투두|장 ?볼 ?(거|것)|장보기|쇼핑 ?(목록|리스트)|살 ?(거|것)")
 
@@ -328,7 +348,7 @@ object Brain {
             }
         }
         if (chosen != null && !(wantsSms && chosen.app != "문자" && spoken.isNotBlank())) {
-            draft = Draft(chosen.name, msg, System.currentTimeMillis())
+            draft = Draft(chosen.name, msg, System.currentTimeMillis(), app = chosen.app)
             return if (chosen.group) "${chosen.name} 단톡방에, $msg, 라고 보낼까요?" else "${chosen.name}에게, $msg, 라고 보낼까요?"
         }
         // 알림이 없는 상대
@@ -607,7 +627,8 @@ object Brain {
             return "문자 화면을 열게요. ${d.message}, 라고 적어 뒀으니 보내기 버튼만 눌러 주세요."
         }
         if (!Actions.beginSave()) return "취소했어요."
-        return if (NotifListener.send(ctx, d.to, d.message)) d.to + (if (d.to.endsWith("방")) "에" else "에게") + ", ${d.message}, 라고 보냈어요."
+        // 확인한 뒤에 그 이름의 알림이 다른 앱의 것으로 바뀌었으면 보내지 않는다
+        return if (NotifListener.send(ctx, d.to, d.message, d.app.ifBlank { null })) d.to + (if (d.to.endsWith("방")) "에" else "에게") + ", ${d.message}, 라고 보냈어요."
         else "보내지 못했어요. ${d.to}의 알림이 사라져서 그래요. 새 메시지가 오면 다시 답장할 수 있어요."
     }
 
@@ -625,13 +646,19 @@ object Brain {
             val who = (localParse(q)?.first ?: return r).replace(" ", "")
             if (who.isBlank()) return r
             val pr = Prefs(ctx)
+            // 실제 대화 이름과 똑같거나, 등록 이름(key)이 대화 이름과 똑같은 등록의 '부르는 이름'과 똑같을 때만 인정한다.
+            // 등록 이름이 대화 이름의 일부일 뿐이면(예: 등록 "민수" ↔ 대화 "김민수 과장") 다른 사람일 수 있어서 묻는다.
             val hit = NotifListener.replyTargets().filter { t ->
-                val room = pr.roomFor(t.name)
-                (listOf(t.name) + (if (room != null) room.aliases() + room.key else emptyList())).any { it.replace(" ", "") == who }
+                val tn = t.name.replace(" ", "")
+                tn == who || pr.rooms().any { r0 -> r0.key.replace(" ", "") == tn && r0.aliases().any { it.replace(" ", "") == who } }
             }
             if (hit.size != 1 || hit[0].name != d.to) return r
+            // 같은 이름으로 다른 앱·다른 종류의 알림이 섞여 온 적이 있으면 어느 쪽인지 확실하지 않으므로 묻는다
+            if (NotifListener.mixed(hit[0].name)) return r
             if (q.contains("문자") && hit[0].app != "문자") return r
             if (Regex("카톡|카카오|톡으로|톡 ").containsMatchIn(q) && hit[0].app != "카카오톡") return r
+            draft = null
+            return sendDraft(ctx, Draft(d.to, d.message, d.time, app = hit[0].app))
         }
         draft = null
         return sendDraft(ctx, d)
@@ -675,11 +702,10 @@ object Brain {
 
     /** 사용자의 말에 대한 대답. 백그라운드 스레드에서 호출. */
     fun reply(ctx: Context, said: String): String {
-        val s0 = session.get()
-        val r = reply0(ctx, said)
-        // 대답을 만드는 동안 대화가 끝났거나 바뀌었으면, 이 늦은 대답이 남긴 초안·질문은 버린다
-        if (session.get() != s0) synchronized(session) { draft = null; askTo = null }
-        return r
+        // 이 대답이 속한 대화 번호를 적어 둔다. 대답을 만드는 동안 대화가 바뀌면, 이 대답은 초안·질문을 남기지 못한다.
+        val before = mySess.get()
+        mySess.set(session.get())
+        try { return reply0(ctx, said) } finally { if (before == null) mySess.remove() else mySess.set(before) }
     }
 
     private fun reply0(ctx: Context, said: String): String {

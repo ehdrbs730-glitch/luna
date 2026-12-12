@@ -98,8 +98,20 @@ object Actions {
     }
 
     /** "오후 7시 반", "아침 6시 30분", "7시" → (시 0~23, 분). 오전/오후가 없으면 다음에 오는 쪽으로 정한다. */
-    /** "7:30", "07:05"처럼 숫자로만 말한 시각을 "7시 30분" 꼴로 바꾼다. */
-    fun normTime(q: String) = Regex("(?<![0-9])([0-9]{1,2}):([0-5][0-9])(?![0-9])").replace(q) { it.groupValues[1] + "시 " + it.groupValues[2].toInt() + "분" }
+    /**
+     * "7:30", "07:05"처럼 숫자로만 말한 시각을 "7시 30분" 꼴로 바꾼다.
+     * "07:05", "00:05"처럼 0으로 시작하는 두 자리는 24시간 표기이므로 오전으로, "12:30"은 낮 12시로 못 박는다.
+     * (13시 이상은 숫자 그대로 24시간으로 읽힌다. 앞에 오전·오후를 말했으면 그 말을 따른다.)
+     */
+    fun normTime(q: String): String {
+        val re = Regex("(?<![0-9:])([0-9]{1,2}):([0-5][0-9])(?![0-9:])")
+        return re.replace(q) { m ->
+            val hs = m.groupValues[1]
+            val said = Regex("(오전|오후|아침|새벽|낮|저녁|밤) ?$").containsMatchIn(q.substring(0, m.range.first))
+            val ap = if (said) "" else if (hs.length == 2 && hs.startsWith("0")) "오전 " else if (hs == "12") "오후 " else ""
+            ap + hs.toInt() + "시 " + m.groupValues[2].toInt() + "분"
+        }
+    }
 
     fun clockTime(q0: String, morning: Boolean = false): Pair<Int, Int>? {
         val q = normTime(q0)
@@ -153,7 +165,7 @@ object Actions {
         }
         var t = clockTime(q, true) ?: return "몇 시에 맞출지 못 알아들었어요. 예를 들어, 아침 7시 알람 맞춰 줘, 라고 말해 주세요."
         // "7시에 깨워 줘"처럼 오전·오후를 말하지 않은 기상 알람은 아침으로 본다
-        if (Regex("깨워|모닝콜|기상|일어나").containsMatchIn(q) && !Regex("오전|오후|아침|새벽|낮|저녁|밤|[0-9]{2}:[0-9]{2}").containsMatchIn(q) && t.first - 12 in 4..11) t = Pair(t.first - 12, t.second)
+        if (Regex("깨워|모닝콜|기상|일어나").containsMatchIn(q) && !Regex("오전|오후|아침|새벽|낮|저녁|밤|(1[3-9]|2[0-4]) ?시").containsMatchIn(normTime(q)) && t.first - 12 in 4..11) t = Pair(t.first - 12, t.second)
         val now = System.currentTimeMillis()
         val c = Calendar.getInstance()
         if (q.contains("모레")) c.add(Calendar.DAY_OF_YEAR, 2) else if (q.contains("내일")) c.add(Calendar.DAY_OF_YEAR, 1)

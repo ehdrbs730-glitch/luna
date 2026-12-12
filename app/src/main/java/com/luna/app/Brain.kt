@@ -50,12 +50,41 @@ object Brain {
     private val replyStrong = Regex("답장|보내 ?줘|전해 ?줘|전달해|톡 ?해 ?줘|문자 ?해 ?줘|카톡 ?해 ?줘")
     private val replyWeak = Regex("(라고|다고|냐고|자고) ?(해|말해|전해|보내)")
 
-    private class Draft(val to: String, val message: String, val time: Long, val number: String = "", val kakaoFirst: Boolean = false)
-    private var draft: Draft? = null
+    private class Draft(val to: String, val message: String, val time: Long, val number: String = "", val kakaoFirst: Boolean = false, val target: NotifListener.Target? = null)
+    // 초안과 "뭐라고 보낼까요?" 질문은 만든 대화(session)에 묶인다.
+    // 다른 대화에서는 보이지 않고, 이미 끝난 대화의 늦은 대답은 새로 저장하지도, 남의 것을 지우지도 못한다.
+    private var draftRaw: Draft? = null
+    private var draftSess = -1
+    private var draft: Draft?
+        get() = synchronized(session) { if (draftSess == session.get()) draftRaw else null }
+        set(v) = synchronized(session) {
+            val mine = mySess.get() ?: session.get()
+            if (v == null) { if (draftSess == mine) draftRaw = null }
+            else if (mine == session.get()) { draftRaw = v; draftSess = mine }
+        }
     private var askedAt = 0L
     /** "엄마한테 카톡 보내 줘"처럼 내용 없이 말했을 때, 다음 말을 내용으로 받는다 */
     private class AskTo(val name: String, val sms: Boolean, val time: Long)
-    private var askTo: AskTo? = null
+    private var askRaw: AskTo? = null
+    private var askSess = -1
+    private var askTo: AskTo?
+        get() = synchronized(session) { if (askSess == session.get()) askRaw else null }
+        set(v) = synchronized(session) {
+            val mine = mySess.get() ?: session.get()
+            if (v == null) { if (askSess == mine) askRaw = null }
+            else if (mine == session.get()) { askRaw = v; askSess = mine }
+        }
+
+    /** 대화 번호. 대화가 시작·종료·취소될 때마다 바뀐다. */
+    private val session = java.util.concurrent.atomic.AtomicInteger(0)
+    /** 지금 이 스레드가 대답을 만들기 시작했을 때의 대화 번호 */
+    private val mySess = ThreadLocal<Int>()
+
+    /**
+     * 대화가 시작·종료·취소될 때 부른다. 물어 둔 "누구에게 뭐라고 보낼까요?"와 보내려던 초안을 함께 버려서,
+     * 다음 대화의 말("7시 알람 맞춰 줘", "응")이 지난 대화의 메시지로 나가지 않게 한다.
+     */
+    fun dropPending() { synchronized(session) { session.incrementAndGet(); draftRaw = null; askRaw = null; draftSess = -1; askSess = -1 } }
 
     private val listWord = Regex("메모|기억해 ?(줘|둬|놔)|할 ?일|투두|장 ?볼 ?(거|것)|장보기|쇼핑 ?(목록|리스트)|살 ?(거|것)")
 
@@ -280,11 +309,13 @@ object Brain {
             if (raw.isNotBlank()) Store.log(ctx, "⚠️ 메시지 초안 · AI가 보내기 부탁으로 보지 않아서 직접 만들었어요")
             msg = loc.second
             spoken = loc.first
-            to = targets.firstOrNull { t -> t.name == spoken || t.name.contains(spoken) || Prefs(ctx).roomFor(t.name)?.aliases()?.contains(spoken) == true }?.name ?: ""
+            to = pickTarget(ctx, targets, spoken, true)
         } else {
             if (raw.isNotBlank()) Store.log(ctx, "⚠️ 메시지 초안 · 알아듣지 못함 · " + raw.replace(Regex("\\s+"), " ").take(80))
             return null
         }
+        // 말한 이름과 똑같은 대화가 있으면 그쪽이 먼저다 (AI가 비슷한 이름의 다른 사람을 골랐더라도)
+        if (spoken.isNotBlank()) pickTarget(ctx, targets, spoken, false).let { if (it.isNotBlank()) to = it }
         if (msg.isBlank() && spoken.isNotBlank() && prev == null) {
             draft = null
             askTo = AskTo(spoken, q.contains("문자"), System.currentTimeMillis())
@@ -317,7 +348,16 @@ object Brain {
             }
         }
         if (chosen != null && !(wantsSms && chosen.app != "문자" && spoken.isNotBlank())) {
-            draft = Draft(chosen.name, msg, System.currentTimeMillis())
+            // 이름도 앱도 같은 대화가 둘 이상이면(동명이인 등) 어느 쪽인지 루나가 알 수 없다. 아무 데나 보내지 않고 직접 고르게 한다.
+            if (NotifListener.sameAppTwins(chosen.name, chosen.app)) {
+                draft = null
+                if (chosen.app == "카카오톡") {
+                    Actions.launch = Actions.kakaoIntent(msg)
+                    return "${chosen.name} 이름의 대화가 둘 이상이라 제가 고를 수 없어요. 카카오톡을 열게요. 보낼 방을 직접 골라 주세요. 내용은, $msg, 라고 적어 뒀어요."
+                }
+                return "${chosen.name} 이름의 대화가 둘 이상이라 제가 고를 수 없어요. 문자 앱에서 직접 보내 주세요."
+            }
+            draft = Draft(chosen.name, msg, System.currentTimeMillis(), target = chosen)
             return if (chosen.group) "${chosen.name} 단톡방에, $msg, 라고 보낼까요?" else "${chosen.name}에게, $msg, 라고 보낼까요?"
         }
         // 알림이 없는 상대
@@ -482,14 +522,21 @@ object Brain {
     /** 휴대폰을 직접 움직이는 부탁들. 해당하지 않으면 null. */
     private fun device(ctx: Context, q: String): String? {
         val x = q.replace(Regex("[.!?]+$"), "").trim()
-        val off = Regex("취소|꺼|끄|지워|삭제|해제|멈춰|중지").containsMatchIn(x)
+        val off = Regex("취소|꺼|끄|지워|삭제|해제|멈춰|중지|없애|빼 ?줘|치워").containsMatchIn(x)
+        val xs = x.replace(" ", "")
         if (Regex("타이머").containsMatchIn(x)) return if (off) Actions.cancelAlarms(ctx, true, x) else if (Regex("남았|얼마|확인").containsMatchIn(x)) Actions.timerText(ctx) else Actions.setTimer(ctx, x)
         if (Regex("알람|모닝콜").containsMatchIn(x)) {
             if (off) return Actions.cancelAlarms(ctx, false, x)
-            if (Regex("확인").containsMatchIn(x)) return Actions.nextAlarmText(ctx)
+            if (Regex("확인|언제|몇 ?시에? ?(울|맞|있)|있어|있나|있니|목록|뭐 ?(있|맞)").containsMatchIn(x)) return Actions.nextAlarmText(ctx)
+            // "알람 7시", "7시에 알람 해", "10분 뒤 알람 부탁해"처럼 시각만 있어도 맞춘다
+            if (Actions.clockTime(x, true) != null || Actions.relativeMs(x) != null) return Actions.setAlarm(ctx, x)
             if (Regex("맞춰|설정|해 ?줘|울려|켜").containsMatchIn(x) || (Regex("(알람|모닝콜)$").containsMatchIn(x) && (Actions.clockTime(x, true) != null || Actions.relativeMs(x) != null))) return Actions.setAlarm(ctx, x)
         }
-        if (Regex("(손전등|플래시|후레쉬|후레시)").containsMatchIn(x)) return Actions.torch(ctx, !Regex("꺼|끄").containsMatchIn(x))
+        // 손전등: 받아 적은 글의 띄어쓰기가 달라도, "불 꺼 줘"처럼 말해도 알아듣는다
+        if (Regex("손전등|플래시|플래쉬|플레시|후레쉬|후레시|후래쉬|후라시|랜턴|(?<!하이)라이트").containsMatchIn(xs) || Regex("^불(빛)?(좀)?(켜|꺼|끄)").containsMatchIn(xs))
+            return Actions.torch(ctx, !Regex("꺼|끄|오프|off|OFF").containsMatchIn(xs))
+        // 루나가 켜 둔 손전등은 "꺼 줘", "이제 꺼"만 해도 끈다
+        if (Actions.torchOn && Regex("^(그거|이거|이제|다시|그만)?(좀)?(꺼|끄)").containsMatchIn(xs)) return Actions.torch(ctx, false)
         if (Regex("(컴퓨터|컴터|피시|피씨|PC|pc|데스크탑|데스크톱|본체) ?(좀 )?(켜|부팅)").containsMatchIn(x)) return Actions.wakePc(ctx)
         if (Regex("(볼륨|소리|음량).{0,4}(키워|올려|크게|높여)").containsMatchIn(x)) return Actions.volume(ctx, true)
         if (Regex("(볼륨|소리|음량).{0,4}(줄여|내려|작게|낮춰)").containsMatchIn(x)) return Actions.volume(ctx, false)
@@ -503,7 +550,8 @@ object Brain {
             // 음악이 아닌 것(에어컨, 이야기, 뉴스 등)은 음악으로 보내지 않는다
             val notMusic = Regex("에어컨|보일러|티비|TV|tv|텔레비전|히터|선풍기|난방|냉방|뉴스|영상|드라마|영화|하이라이트|경기|방송|채널|유튜브$|이야기|얘기|농담|메시지|카톡|문자|일정|날씨|브리핑").containsMatchIn(raw)
             val musicWord = Regex("노래|음악|곡|플레이리스트|플리|앨범|뮤직|라디오").containsMatchIn(raw)
-            if (!notMusic && (verb != "들려" || musicWord)) {
+            // "아이유 좋은 날 들려줘"처럼 노래라는 말이 없어도 받는다. 그냥 "들려줘"만은 받지 않는다.
+            if (!notMusic && (verb != "들려" || musicWord || raw.isNotBlank())) {
                 var w = raw.replace(Regex("(유튜브 ?뮤직|유튭 ?뮤직)(에서|으로)?"), "").trim()
                 if (w == "노래" || w == "음악" || w == "아무거나" || w == "아무 노래" || w == "아무 노래나") w = ""
                 return Actions.playMusic(ctx, w)
@@ -517,10 +565,10 @@ object Brain {
         if (!Regex("일정|날씨|메시지|카톡|문자|사용법|기능|뉴스|메뉴|방법|안내 ?방송|안내 ?문").containsMatchIn(x)) {
             Regex("^(.*?)(으로|로|까지|에)? ?(좀 )?(안내|경로)(를)? ?(좀 )?(해|시작해|시작|부탁해|알려|찾아|보여)? ?(줘|주세요|줄래|봐)?$").find(x)?.let { m ->
                 val d = m.groupValues[1].trim()
-                if (d.length >= 2) return Actions.navigate(ctx, d)
+                if (d.length >= 2 || d == "집") return Actions.navigate(ctx, d)
             }
             Regex("^(.*?)(으로|로|까지|에)? ?(좀 )?(가자|가 ?줘|가 ?주세요|데려다 ?(줘|주세요)|출발(하자|해 ?줘|해)?)$").find(x)?.let { m ->
-                val d = m.groupValues[1].trim()
+                val d = m.groupValues[1].trim().replace(Regex("^우리 ?(?=집|회사)"), "")
                 if ((d.length >= 2 || d == "집") && !Regex("러$|같이|우리|이제|빨리|어디|언제|그만|나$").containsMatchIn(d)) return Actions.navigate(ctx, d)
             }
         }
@@ -549,16 +597,101 @@ object Brain {
      * 그런데도 AI가 "했어요"라고 답하면 거짓말이므로 막는다.
      */
     private fun fakeDone(q: String, a: String): Boolean {
-        val x = q.replace(Regex("[.!?~ ]+$"), "")
-        // 부탁하는 말투인가 ("~해 줘", "~해", "~켜", "~꺼")
-        val asks = Regex("(줘|줘요|주세요|줄래|줄래요|주라|해|해라|해요|하자|해 ?봐|켜|꺼|틀어|열어|닫아|보내|찍어|맞춰|바꿔|지워|걸어|눌러|올려|내려)$").containsMatchIn(x)
-        // 말로 답하면 되는 부탁은 괜찮다 ("알려 줘", "설명해 줘", "추천해 줘")
-        val talkOnly = Regex("알려|말해|설명|추천|번역|계산|요약|정리|읽어|얘기|이야기|가르쳐|골라|정해|지어|만들어|써 ?줘|불러|대답|해석|비교|세어|뭐|왜|어떻게|어때|누구|언제|어디|몇").containsMatchIn(x)
-        val claims = Regex("(했|었|았|렸|뒀|놨|켰|껐|냈|쳤|췄|꿨|웠|겼|졌)(어요|습니다|답니다)|완료(했|됐|되었)|해 ?드렸|(할|해 ?드릴|드릴|보낼|켤|끌|열|맞출|바꿀|찍을|걸)게요").containsMatchIn(a)
-        if (asks && !talkOnly && claims) return true
-        // 어떤 말투든, 휴대폰 동작을 했다고 하는 대답은 막는다
-        return Regex("(보냈|전송했|전화를? ?걸었|걸어 ?드렸|맞췄|설정했|안내를? ?시작했|열었|캡처했|캡쳐했|찍었|껐|켰|삭제했|지웠|예약했|주문했|결제했|등록했|저장했|실행했|재생했|틀었)(어요|습니다)").containsMatchIn(a) &&
-            Regex("보내|전화|알람|타이머|안내|열어|켜|꺼|캡처|캡쳐|찍어|저장|삭제|지워|예약|주문|결제|등록|실행|재생|틀어").containsMatchIn(q)
+        // 휴대폰에 무언가를 해 달라는 말일 때만 본다. 그냥 묻는 말이나 이야기는 막지 않는다.
+        val kw = Regex("보내|전송|전화|알람|타이머|안내|열어|켜|꺼|끄|캡처|캡쳐|찍어|저장|삭제|지워|예약|주문|결제|등록|실행|재생|틀어|맞춰|바꿔|걸어|눌러|닫아|설정|올려|내려|높여|낮춰|줄여|키워|늘려|조절|조정|해제|연결|끊어|잠가|잠궈|설치|업데이트|넣어|옮겨|복사|공유|녹음|녹화|촬영|밝기|볼륨|음량|무음|진동|모드").containsMatchIn(q)
+        // 말로 답하면 되는 부탁 ("알려 줘", "설명해 줘")
+        val talkOnly = Regex("알려|말해|설명|추천|번역|계산|요약|정리|읽어|얘기|이야기|가르쳐|뭐|왜|어떻게|어때|누구|언제|어디|몇").containsMatchIn(q)
+        // 위 낱말에 없더라도 시키는 말투("~해 줘")면 본다. 이때는 했다는 대답만 막는다.
+        val imper = !talkOnly && Regex("(줘|줘요|주세요|줄래|줄래요|주라|해|해라|해 ?봐)[.!?~ ]*$").containsMatchIn(q.trim())
+        if (!kw && !imper) return false
+        // 했다고 하는 대답
+        if (Regex("(보냈|전송했|전화를? ?걸었|걸어 ?드렸|맞췄|설정했|안내를? ?시작했|열었|캡처했|캡쳐했|찍었|껐|켰|삭제했|지웠|예약했|주문했|결제했|등록했|저장했|실행했|재생했|틀었|바꿨|닫았|눌렀|올렸|내렸|높였|낮췄|줄였|키웠|늘렸|조절했|조정했|해제했|연결했|끊었|잠갔|설치했|녹음했|녹화했|변경했)(어요|습니다)|완료(했|됐|되었)|(켜|꺼|열어|보내|맞춰|틀어|바꿔|지워|걸어|찍어|넣어|올려|내려|높여|낮춰|줄여|키워|늘려|끊어|잠가|옮겨|닫아|눌러) ?드렸(어요|습니다)").containsMatchIn(a)) return true
+        if (talkOnly) return false
+        // 휴대폰 동작을 시킨 말이면 낱말 목록에 없는 꼴("활성화했어요", "켜졌습니다", "변경할게요", "설정 완료")도 막는다.
+        // "할 수 없어요"처럼 못 한다고 밝힌 대답은 그대로 둔다.
+        if (kw && imper && !Regex("수 ?(는|가)? ?없|못 ?(해|하|합)|불가|지원하지|안 ?(돼|되)|어려워|어렵").containsMatchIn(a)) {
+            if (Regex("완료").containsMatchIn(a)) return true
+            for (m in Regex("([가-힣])(어요|습니다|게요)").findAll(a)) {
+                val jong = (m.groupValues[1][0].code - 0xAC00) % 28
+                val tail = m.groupValues[2]
+                // 받침 ㅆ + 어요/습니다 = 했다는 말, 받침 ㄹ + 게요 = 하겠다는 말
+                if ((jong == 20 && tail != "게요") || (jong == 8 && tail == "게요")) return true
+            }
+        }
+        // "저장해 드렸어요" 같은 두루뭉술한 완료 표현도 막는다 ("설명해 드렸어요"처럼 말로 한 일은 빼고)
+        if (Regex("해 ?드렸(어요|습니다)").containsMatchIn(a)) return true
+        // 하겠다고 하는 대답 ("보낼게요", "켜 드릴게요"). 휴대폰 동작 낱말이 있을 때만 ("농담 해 드릴게요"는 괜찮다).
+        return kw && Regex("(보낼|전송할|켤|끌|열|맞출|바꿀|찍을|걸|틀|지울|저장할|등록할|예약할|실행할|닫을|설정할|올릴|내릴|높일|낮출|줄일|키울|늘릴|조절할|연결할|해제할|해 ?드릴|켜 ?드릴|꺼 ?드릴|열어 ?드릴|보내 ?드릴|맞춰 ?드릴|틀어 ?드릴|올려 ?드릴|내려 ?드릴|줄여 ?드릴|높여 ?드릴|낮춰 ?드릴)게요").containsMatchIn(a)
+    }
+
+    /**
+     * 말한 이름으로 답장할 대화를 고른다. 이름이 똑같은 것 → 등록한 부르는 이름이 똑같은 것(하나뿐일 때) 순서.
+     * loose이면 이름의 일부만 맞는 것도 받되, 그런 대화가 하나뿐일 때만. 못 고르면 빈 문자열.
+     */
+    private fun pickTarget(ctx: Context, targets: List<NotifListener.Target>, spoken: String, loose: Boolean): String {
+        val s = spoken.replace(" ", "")
+        if (s.isBlank()) return ""
+        targets.firstOrNull { it.name.replace(" ", "") == s }?.let { return it.name }
+        val pr = Prefs(ctx)
+        val al = targets.filter { t -> pr.roomFor(t.name)?.aliases()?.any { it.replace(" ", "") == s } == true }
+        if (al.size == 1) return al[0].name
+        if (!loose || al.size > 1) return ""
+        val part = targets.filter { it.name.replace(" ", "").contains(s) }
+        return if (part.size == 1) part[0].name else ""
+    }
+
+    /** 만들어 둔 초안을 실제로 보낸다 (또는 보내는 화면을 연다). */
+    private fun sendDraft(ctx: Context, d: Draft): String {
+        if (d.kakaoFirst) {
+            Actions.launch = Actions.kakaoIntent(d.message)
+            Store.log(ctx, "↗️ 카톡 쓰기 화면 열기 · ${d.to}: " + d.message.take(40))
+            return "${d.to}에게서 온 알림이 없어서 바로 보낼 수는 없어요. 카카오톡을 열게요. ${d.to} 방을 누르고 확인을 누르면, ${d.message}, 라고 보내져요."
+        }
+        if (d.number.isNotBlank()) {
+            Actions.launch = Actions.smsIntent(d.number, d.message)
+            Store.log(ctx, "↗️ 문자 쓰기 화면 열기 · ${d.to}: " + d.message.take(40))
+            return "문자 화면을 열게요. ${d.message}, 라고 적어 뒀으니 보내기 버튼만 눌러 주세요."
+        }
+        if (!Actions.beginSave()) return "취소했어요."
+        // 처음 고른 대화가 아니게 됐으면(같은 이름의 다른 대화 알림이 그사이에 옴) 보내지 않는다
+        val t0 = d.target ?: return "보내지 못했어요. 다시 말해 주세요."
+        if (NotifListener.sameAppTwins(d.to, t0.app)) return "${d.to} 이름의 대화가 둘 이상이라 보내지 않았어요. 카카오톡에서 방을 직접 골라 보내 주세요."
+        return if (NotifListener.send(ctx, d.to, d.message, t0)) d.to + (if (d.to.endsWith("방")) "에" else "에게") + ", ${d.message}, 라고 보냈어요."
+        else "보내지 못했어요. ${d.to}의 알림이 사라져서 그래요. 새 메시지가 오면 다시 답장할 수 있어요."
+    }
+
+    /**
+     * 설정에서 '보내기 전에 물어보기'를 꺼 두었을 때, 처음 한 말 그대로 바로 보내도 되는지 본다.
+     * 알림 답장으로 실제 전송되는 경우는 엄격하게: 말에서 받는 사람 자리("○○한테")에 온 이름이
+     * 답장할 수 있는 대화 가운데 정확히 하나의 이름(또는 등록한 부르는 이름)과 같고, 말한 앱(카톡·문자)도 맞을 때만.
+     * 하나라도 어긋나면 평소처럼 "~라고 보낼까요?" 하고 묻는다. 뒤이은 대답이나 고쳐 말하기에는 쓰지 않는다.
+     */
+    private fun autoSend(ctx: Context, q: String, r: String?): String? {
+        val d = draft
+        if (r == null || d == null || Prefs(ctx).sendAsk) return r
+        if (!d.kakaoFirst && d.number.isBlank()) {
+            val who = (localParse(q)?.first ?: return r).replace(" ", "")
+            if (who.isBlank()) return r
+            val pr = Prefs(ctx)
+            // 실제 대화 이름과 똑같거나, 등록 이름(key)이 대화 이름과 똑같은 등록의 '부르는 이름'과 똑같을 때만 인정한다.
+            // 등록 이름이 대화 이름의 일부일 뿐이면(예: 등록 "민수" ↔ 대화 "김민수 과장") 다른 사람일 수 있어서 묻는다.
+            val hit = NotifListener.replyTargets().filter { t ->
+                val tn = t.name.replace(" ", "")
+                tn == who || pr.rooms().any { r0 -> r0.key.replace(" ", "") == tn && r0.aliases().any { it.replace(" ", "") == who } }
+            }
+            if (hit.size != 1 || hit[0].name != d.to) return r
+            // 같은 이름으로 다른 앱·다른 종류의 알림이 섞여 온 적이 있으면 어느 쪽인지 확실하지 않으므로 묻는다
+            if (NotifListener.mixed(hit[0].name)) return r
+            if (q.contains("문자") && hit[0].app != "문자") return r
+            if (Regex("카톡|카카오|톡으로|톡 ").containsMatchIn(q) && hit[0].app != "카카오톡") return r
+            // 초안을 만들 때 고른 대화와 지금 확인한 대화가 같아야 한다
+            val t0 = d.target
+            if (t0 == null || t0.app != hit[0].app || t0.group != hit[0].group || t0.cid != hit[0].cid) return r
+            draft = null
+            return sendDraft(ctx, d)
+        }
+        draft = null
+        return sendDraft(ctx, d)
     }
 
     private fun callName(s: String): String =
@@ -599,6 +732,13 @@ object Brain {
 
     /** 사용자의 말에 대한 대답. 백그라운드 스레드에서 호출. */
     fun reply(ctx: Context, said: String): String {
+        // 이 대답이 속한 대화 번호를 적어 둔다. 대답을 만드는 동안 대화가 바뀌면, 이 대답은 초안·질문을 남기지 못한다.
+        val before = mySess.get()
+        mySess.set(session.get())
+        try { return reply0(ctx, said) } finally { if (before == null) mySess.remove() else mySess.set(before) }
+    }
+
+    private fun reply0(ctx: Context, said: String): String {
         val pr = Prefs(ctx)
         var q = said.trim()
         val call = Regex("^(헤이 ?)?" + Regex.escape(pr.lunaName) + "(야|아)?[,. ]+")
@@ -621,6 +761,7 @@ object Brain {
         askTo = null
         if (at != null && now - at.time < 2 * 60_000L) {
             if (no.matches(q) || Regex("^(됐어|그만|아니다|안 ?보내)").containsMatchIn(q)) return "알겠어요. 보내지 않을게요."
+            // 뒤이은 대답으로 만든 메시지는 반드시 확인을 거친다
             val r = makeDraft(ctx, at.name + "한테 " + (if (at.sms) "문자로" else "카톡으로") + " 이렇게 보내 줘: " + q, null)
             return r ?: "보낼 문장을 만들지 못했어요. 다시 말해 주세요."
         }
@@ -628,24 +769,9 @@ object Brain {
         // 1. 보내려던 답장이 있을 때
         val d = draft
         if (d != null && now - d.time < 3 * 60_000L) {
-            if (isYes(q)) {
-                draft = null
-                if (d.kakaoFirst) {
-                    Actions.launch = Actions.kakaoIntent(d.message)
-                    Store.log(ctx, "↗️ 카톡 쓰기 화면 열기 · ${d.to}: " + d.message.take(40))
-                    return "카카오톡을 열게요. ${d.to} 방을 누르고 확인만 누르면 보내져요."
-                }
-                if (d.number.isNotBlank()) {
-                    Actions.launch = Actions.smsIntent(d.number, d.message)
-                    Store.log(ctx, "↗️ 문자 쓰기 화면 열기 · ${d.to}: " + d.message.take(40))
-                    return "문자 화면을 열게요. 보내기 버튼만 눌러 주세요."
-                }
-                if (!Actions.beginSave()) return "취소했어요."
-                return if (NotifListener.send(ctx, d.to, d.message)) "${d.to}에게 보냈어요."
-                else "보내지 못했어요. ${d.to}의 알림이 사라져서 그래요. 새 메시지가 오면 다시 답장할 수 있어요."
-            }
+            if (isYes(q)) { draft = null; return sendDraft(ctx, d) }
             if (no.matches(q)) { draft = null; return "알겠어요. 보내지 않았어요." }
-            val again = makeDraft(ctx, q, d)
+            val again = makeDraft(ctx, q, d)      // 고쳐 말한 것도 확인을 거친다
             if (again != null) return again
             draft = null
         } else draft = null
@@ -772,7 +898,7 @@ object Brain {
 
         // 8. 답장 보내기
         if (asksReply) {
-            val r = makeDraft(ctx, q, null)
+            val r = autoSend(ctx, q, makeDraft(ctx, q, null))
             if (r != null) return r
             if (replyStrong.containsMatchIn(q) && Regex("^(답장|보내|전해)").containsMatchIn(q)) {
                 return "누구에게 뭐라고 보낼지 함께 말해 주세요. 예를 들어, 민수한테 10분 늦는다고 해 줘, 라고요."
@@ -803,7 +929,7 @@ object Brain {
         return try {
             val a = Gemini.generate(ctx, turns, SYS.replace("%NAME%", pr.lunaName)).replace("*", "").replace("#", "").trim()
             if (a.isBlank()) "대답을 만들지 못했어요. 다시 물어봐 주세요."
-            else if (fakeDone(q, a)) "그건 제가 아직 못 하는 일이거나 못 알아들은 말이에요. 조금 다르게 다시 말해 주세요."
+            else if (fakeDone(q, a)) "그건 제가 아직 못 하는 일이에요."
             else {
                 history.add(Gemini.Turn("user", q))
                 history.add(Gemini.Turn("model", a))

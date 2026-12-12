@@ -125,6 +125,7 @@ class ListenActivity : Activity() {
         afterLaunch = null
         afterClose = false
         Actions.dropDelete()      // 물어 둔 "모두 지울까요?"도 이 대화의 것이므로 함께 버린다
+        Brain.dropPending()       // 물어 둔 "뭐라고 보낼까요?"와 보내려던 초안도 버린다
         // 기다리던 앱 열기(잠금 해제 대기 포함)도 이 요청의 것이므로 함께 버린다
         pendingLaunch = null
         waitingUnlock = false
@@ -312,7 +313,9 @@ class ListenActivity : Activity() {
             val was = listening
             listening = false
             if (was) try { sr?.cancel() } catch (e: Exception) { }
-            afterLaunch = null
+            // 부르기 서비스가 넘겨준 '말한 뒤 열 화면' (잠금 화면에서 부른 길 안내·전화 등). 잠금을 풀면 바로 열린다.
+            @Suppress("DEPRECATION")
+            afterLaunch = try { i.getParcelableExtra<Intent>("open") } catch (e: Exception) { null }
             afterClose = false
             pendingLaunch = null
             state.text = "읽어 드릴게요"

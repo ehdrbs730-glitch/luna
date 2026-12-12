@@ -256,10 +256,22 @@ class SettingsActivity : Activity() {
 
             card {
                 label("알람 · 말 끊기", 18f, C.GOLD, true)
-                toggle("알람을 시계 앱에 등록하기", pr.clockAlarm) { pr.clockAlarm = it }
-                label("켜 두면 알람이 삼성 시계 앱 목록에 들어가요. 등록이 안 됐을 때는 루나가 대신 울려요. 끄면 루나가 직접 울려요.", 13f, C.DIM)
+                toggle("알람을 시계 앱에도 등록하기", pr.clockAlarm) { pr.clockAlarm = it }
+                label("꺼 두면 루나가 직접 울리고, 화면이 꺼져 있어도 말로 맞추고 지울 수 있어요. 켜면 삼성 시계 앱 목록에도 들어가지만, 잠금을 풀어야 등록되고 지울 때는 시계 앱에서 직접 꺼야 해요.", 13f, C.DIM)
                 toggle("말하는 중에 “그만” 듣기", pr.bargeIn) { pr.bargeIn = it }
                 label("루나가 말하는 도중에 “그만”, “멈춰”라고 하면 말을 멈춰요. 화면의 대답 글을 눌러도 멈춰요.", 13f, C.DIM)
+                toggle("노래가 나올 때도 부르는 말 듣기", pr.wakeOnMusic) { pr.wakeOnMusic = it }
+                label("노래나 영상 소리가 크면 잘 못 알아들을 수 있어요. 노래가 자꾸 끊기면 꺼 주세요.", 13f, C.DIM)
+                toggle("메시지를 보내기 전에 물어보기", pr.sendAsk) { pr.sendAsk = it }
+                label("꺼 두면 “누구한테 뭐라고 보내 줘”라고 했을 때 묻지 않고 바로 보내요. 잘못 알아들은 말이 그대로 갈 수 있어요.", 13f, C.DIM)
+            }
+
+            card {
+                label("집 · 회사 주소", 18f, C.GOLD, true)
+                label("“집으로 가자”, “회사로 안내해 줘”에 쓰여요. 도로명 주소나 건물 이름을 적어 주세요. 이 휴대폰 안에만 저장돼요.", 14f, C.TEXT)
+                val home = input("집 주소", pr.homeAddr)
+                val work = input("회사 주소", pr.workAddr)
+                btn("주소 저장", true) { pr.homeAddr = home.text.toString(); pr.workAddr = work.text.toString(); toast("저장했어요") }
             }
 
             if (WakeService.ENABLED) card {

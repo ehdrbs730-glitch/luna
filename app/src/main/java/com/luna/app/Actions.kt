@@ -98,7 +98,23 @@ object Actions {
     }
 
     /** "오후 7시 반", "아침 6시 30분", "7시" → (시 0~23, 분). 오전/오후가 없으면 다음에 오는 쪽으로 정한다. */
-    fun clockTime(q: String, morning: Boolean = false): Pair<Int, Int>? {
+    /**
+     * "7:30", "07:05"처럼 숫자로만 말한 시각을 "7시 30분" 꼴로 바꾼다.
+     * "07:05", "00:05"처럼 0으로 시작하는 두 자리는 24시간 표기이므로 오전으로, "12:30"은 낮 12시로 못 박는다.
+     * (13시 이상은 숫자 그대로 24시간으로 읽힌다. 앞에 오전·오후를 말했으면 그 말을 따른다.)
+     */
+    fun normTime(q: String): String {
+        val re = Regex("(?<![0-9:])([0-9]{1,2}):([0-5][0-9])(?![0-9:])")
+        return re.replace(q) { m ->
+            val hs = m.groupValues[1]
+            val said = Regex("(오전|오후|아침|새벽|낮|저녁|밤) ?$").containsMatchIn(q.substring(0, m.range.first))
+            val ap = if (said) "" else if (hs.length == 2 && hs.startsWith("0")) "오전 " else if (hs == "12") "오후 " else ""
+            ap + hs.toInt() + "시 " + m.groupValues[2].toInt() + "분"
+        }
+    }
+
+    fun clockTime(q0: String, morning: Boolean = false): Pair<Int, Int>? {
+        val q = normTime(q0)
         val m = Regex("(오전|오후|아침|새벽|낮|저녁|밤)? ?$N ?시(?!간) ?(?:([0-9]+|[가-힣]{1,3}) ?분|(반))?").findAll(q).firstOrNull { n(it.groupValues[2]) != null } ?: return null
         val h0 = n(m.groupValues[2]) ?: return null
         if (h0 !in 0..24) return null
@@ -108,6 +124,7 @@ object Actions {
         val h12 = h0 % 12
         val h = when {
             h0 > 12 -> h0 % 24
+            h0 == 0 -> 0                 // "0시"는 언제나 자정
             ap == "오전" || ap == "아침" || ap == "새벽" -> h12
             ap == "오후" || ap == "저녁" || ap == "낮" -> h12 + 12
             ap == "밤" -> if (h12 in 0..4) h12 else h12 + 12
@@ -148,7 +165,7 @@ object Actions {
         }
         var t = clockTime(q, true) ?: return "몇 시에 맞출지 못 알아들었어요. 예를 들어, 아침 7시 알람 맞춰 줘, 라고 말해 주세요."
         // "7시에 깨워 줘"처럼 오전·오후를 말하지 않은 기상 알람은 아침으로 본다
-        if (Regex("깨워|모닝콜|기상|일어나").containsMatchIn(q) && !Regex("오전|오후|아침|새벽|낮|저녁|밤|[0-9]{2}:[0-9]{2}").containsMatchIn(q) && t.first - 12 in 4..11) t = Pair(t.first - 12, t.second)
+        if (Regex("깨워|모닝콜|기상|일어나").containsMatchIn(q) && !Regex("오전|오후|아침|새벽|낮|저녁|밤|(1[3-9]|2[0-4]) ?시").containsMatchIn(normTime(q)) && t.first - 12 in 4..11) t = Pair(t.first - 12, t.second)
         val now = System.currentTimeMillis()
         val c = Calendar.getInstance()
         if (q.contains("모레")) c.add(Calendar.DAY_OF_YEAR, 2) else if (q.contains("내일")) c.add(Calendar.DAY_OF_YEAR, 1)
@@ -265,7 +282,8 @@ object Actions {
      * 말한 시각·되풀이 조건으로 대상을 좁히고, 하나로 정해지지 않으면 아무것도 지우지 않는다.
      * 여러 개를 지우는 것은 "다", "전부"라고 분명히 말했을 때만, 개수를 말하고 확인받은 뒤에 한다.
      */
-    fun cancelAlarms(ctx: Context, timer: Boolean, q: String = ""): String {
+    fun cancelAlarms(ctx: Context, timer: Boolean, q0: String = ""): String {
+        val q = normTime(q0)
         val stopped = Notifier.stopRinging(ctx)
         if (stopped > 0) return "껐어요."        // 울리는 것을 끄는 것과 맞춰 둔 것을 지우는 것은 다르다
         pendingDelete = null
@@ -275,7 +293,7 @@ object Actions {
             launch = Intent(if (timer) AlarmClock.ACTION_SHOW_TIMERS else AlarmClock.ACTION_SHOW_ALARMS)
             return "제가 맞춘 ${name}은 없어요. 시계 앱에서 맞춘 것은 시계 앱에서만 끌 수 있어서 그 화면을 열게요."
         }
-        val all = Regex("다 |다$|전부|모두|모든|싹|전체").containsMatchIn(q)
+        val all = Regex("(?<!마)다( |$)|전부|모두|모든|싹|전체").containsMatchIn(q)
         var sel = every
         var narrowed = false
         if (!timer) {
@@ -288,6 +306,7 @@ object Actions {
                 val hours: Set<Int> = when {
                     h0 !in 0..24 -> emptySet()
                     h0 > 12 -> setOf(h0 % 24)
+                    h0 == 0 -> setOf(0)          // "0시"는 자정만
                     ap == "오전" || ap == "아침" || ap == "새벽" -> setOf(h0 % 12)
                     ap == "오후" || ap == "저녁" || ap == "낮" -> setOf(h0 % 12 + 12)
                     ap == "밤" -> setOf(if (h0 % 12 in 0..4) h0 % 12 else h0 % 12 + 12)
@@ -295,9 +314,12 @@ object Actions {
                 }
                 sel = sel.filter { r -> val c = Calendar.getInstance(); c.timeInMillis = r.at; hours.contains(c.get(Calendar.HOUR_OF_DAY)) && c.get(Calendar.MINUTE) == min }
                 narrowed = true
+            } else if (Regex("[0-9] ?시(?!간)|[0-9]:[0-9]").containsMatchIn(q)) {
+                // 시각을 말한 것 같은데 알아듣지 못했으면 엉뚱한 것을 지우지 않고 되묻는다
+                return "어느 시각인지 못 알아들었어요. 예를 들어, 7시 30분 알람 지워 줘, 라고 말해 주세요."
             }
-            // 되풀이 조건으로 좁힌다
-            val rep = Notes.repOf(q)
+            // 되풀이 조건으로 좁힌다. 지울 때는 "주말 알람"도 주말마다 울리는 알람으로 본다.
+            val rep = Notes.repOf(q).let { if (it == 0 && q.contains("주말")) 3 else it }
             if (rep > 0) { sel = sel.filter { it.rep == rep }; narrowed = true }
             else if (Regex("되풀이|반복").containsMatchIn(q)) { sel = sel.filter { it.rep > 0 }; narrowed = true }
         }
@@ -357,6 +379,8 @@ object Actions {
         }
         val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
         i.putExtra(SearchManager.QUERY, what)
+        // 음악 앱이 이 요청을 못 받으면 유튜브 검색으로 연다
+        i.putExtra("luna_fallback", "https://www.youtube.com/results?search_query=" + Uri.encode(what))
         i.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
         val yt = "com.google.android.apps.youtube.music"
         val installed = try { ctx.packageManager.getPackageInfo(yt, 0); true } catch (e: Exception) { false }
@@ -393,13 +417,24 @@ object Actions {
             cm.setTorchMode(id, on)
             torchOn = on
             if (on) "손전등을 켰어요." else "손전등을 껐어요."
-        } catch (e: Exception) { "손전등을 켜지 못했어요." }
+        } catch (e: Exception) { if (on) "손전등을 켜지 못했어요." else "손전등을 끄지 못했어요." }
     }
 
     // ---------- 길 안내 · 앱 열기 ----------
 
-    fun navigate(ctx: Context, dest: String): String {
-        if (dest.isBlank()) return "어디로 안내할지 못 알아들었어요."
+    fun navigate(ctx: Context, dest0: String): String {
+        if (dest0.isBlank()) return "어디로 안내할지 못 알아들었어요."
+        // "집", "회사"는 설정에 적어 둔 주소로 바꾼다
+        var dest = dest0.trim()
+        var label = ""
+        val d0 = dest.replace(Regex("^우리 ?"), "").replace(" ", "")
+        if (d0 == "집" || d0 == "회사" || d0 == "사무실" || d0 == "직장") {
+            val home = d0 == "집"
+            val saved = if (home) Prefs(ctx).homeAddr else Prefs(ctx).workAddr
+            if (saved.isBlank()) return (if (home) "집" else "회사") + " 주소를 아직 몰라요. 루나 앱 설정의 집, 회사 주소 칸에 적어 주시면 다음부터 바로 안내할게요."
+            label = if (home) "집" else "회사"
+            dest = saved
+        }
         val tmap = try { ctx.packageManager.getPackageInfo("com.skt.tmap.ku", 0); true } catch (e: Exception) { false }
         val geo = "geo:0,0?q=" + Uri.encode(dest)
         // 목적지 좌표를 먼저 찾는다. 찾으면 목록에서 고를 필요 없이 바로 안내가 시작된다.
@@ -427,8 +462,9 @@ object Actions {
         i.putExtra("luna_fallback", geo)   // 못 열면 지도 앱으로 연다
         launch = i
         return when {
+            found && label.isNotBlank() -> "$label, 으로 길 안내를 시작할게요."
             found -> dest + (if (addr.isNotBlank()) ", $addr" else "") + ", 으로 길 안내를 시작할게요. 다른 곳이면 티맵에서 바꿔 주세요."
-            tmap -> "$dest, 위치를 정확히 찾지 못해서 티맵 검색 화면을 열게요. 목적지를 눌러 주세요."
+            tmap -> (label.ifBlank { dest }) + ", 위치를 정확히 찾지 못해서 티맵 검색 화면을 열게요. 목적지를 눌러 주세요."
             else -> "$dest, 지도를 열게요."
         }
     }
@@ -631,7 +667,8 @@ object Actions {
 
     // ---------- 상태 확인 ("알람 켜졌어?", "지금 무음이야?") ----------
 
-    @Volatile private var torchOn = false
+    @Volatile var torchOn = false
+        private set
 
     private fun ask(q: String) = Regex("켜졌|켜져|켜 ?있|꺼졌|꺼져|맞춰졌|맞춰져|맞췄|맞춰 ?놨|해 ?놨|해놓|돼 ?있|되어 ?있|됐어|됐나|됐니|있어|있나|있니|있지|인가|이야|야\\?|언제|몇|얼마|어때|상태|확인|맞아|울려\\?|울리나|연결").containsMatchIn(q)
 

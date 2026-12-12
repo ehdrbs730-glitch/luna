@@ -98,7 +98,11 @@ object Actions {
     }
 
     /** "오후 7시 반", "아침 6시 30분", "7시" → (시 0~23, 분). 오전/오후가 없으면 다음에 오는 쪽으로 정한다. */
-    fun clockTime(q: String, morning: Boolean = false): Pair<Int, Int>? {
+    /** "7:30", "07:05"처럼 숫자로만 말한 시각을 "7시 30분" 꼴로 바꾼다. */
+    fun normTime(q: String) = Regex("(?<![0-9])([0-9]{1,2}):([0-5][0-9])(?![0-9])").replace(q) { it.groupValues[1] + "시 " + it.groupValues[2].toInt() + "분" }
+
+    fun clockTime(q0: String, morning: Boolean = false): Pair<Int, Int>? {
+        val q = normTime(q0)
         val m = Regex("(오전|오후|아침|새벽|낮|저녁|밤)? ?$N ?시(?!간) ?(?:([0-9]+|[가-힣]{1,3}) ?분|(반))?").findAll(q).firstOrNull { n(it.groupValues[2]) != null } ?: return null
         val h0 = n(m.groupValues[2]) ?: return null
         if (h0 !in 0..24) return null
@@ -108,6 +112,7 @@ object Actions {
         val h12 = h0 % 12
         val h = when {
             h0 > 12 -> h0 % 24
+            h0 == 0 -> 0                 // "0시"는 언제나 자정
             ap == "오전" || ap == "아침" || ap == "새벽" -> h12
             ap == "오후" || ap == "저녁" || ap == "낮" -> h12 + 12
             ap == "밤" -> if (h12 in 0..4) h12 else h12 + 12
@@ -265,7 +270,8 @@ object Actions {
      * 말한 시각·되풀이 조건으로 대상을 좁히고, 하나로 정해지지 않으면 아무것도 지우지 않는다.
      * 여러 개를 지우는 것은 "다", "전부"라고 분명히 말했을 때만, 개수를 말하고 확인받은 뒤에 한다.
      */
-    fun cancelAlarms(ctx: Context, timer: Boolean, q: String = ""): String {
+    fun cancelAlarms(ctx: Context, timer: Boolean, q0: String = ""): String {
+        val q = normTime(q0)
         val stopped = Notifier.stopRinging(ctx)
         if (stopped > 0) return "껐어요."        // 울리는 것을 끄는 것과 맞춰 둔 것을 지우는 것은 다르다
         pendingDelete = null
@@ -275,7 +281,7 @@ object Actions {
             launch = Intent(if (timer) AlarmClock.ACTION_SHOW_TIMERS else AlarmClock.ACTION_SHOW_ALARMS)
             return "제가 맞춘 ${name}은 없어요. 시계 앱에서 맞춘 것은 시계 앱에서만 끌 수 있어서 그 화면을 열게요."
         }
-        val all = Regex("다 |다$|전부|모두|모든|싹|전체").containsMatchIn(q)
+        val all = Regex("(?<!마)다( |$)|전부|모두|모든|싹|전체").containsMatchIn(q)
         var sel = every
         var narrowed = false
         if (!timer) {
@@ -288,6 +294,7 @@ object Actions {
                 val hours: Set<Int> = when {
                     h0 !in 0..24 -> emptySet()
                     h0 > 12 -> setOf(h0 % 24)
+                    h0 == 0 -> setOf(0)          // "0시"는 자정만
                     ap == "오전" || ap == "아침" || ap == "새벽" -> setOf(h0 % 12)
                     ap == "오후" || ap == "저녁" || ap == "낮" -> setOf(h0 % 12 + 12)
                     ap == "밤" -> setOf(if (h0 % 12 in 0..4) h0 % 12 else h0 % 12 + 12)
@@ -295,9 +302,12 @@ object Actions {
                 }
                 sel = sel.filter { r -> val c = Calendar.getInstance(); c.timeInMillis = r.at; hours.contains(c.get(Calendar.HOUR_OF_DAY)) && c.get(Calendar.MINUTE) == min }
                 narrowed = true
+            } else if (Regex("[0-9] ?시(?!간)|[0-9]:[0-9]").containsMatchIn(q)) {
+                // 시각을 말한 것 같은데 알아듣지 못했으면 엉뚱한 것을 지우지 않고 되묻는다
+                return "어느 시각인지 못 알아들었어요. 예를 들어, 7시 30분 알람 지워 줘, 라고 말해 주세요."
             }
-            // 되풀이 조건으로 좁힌다
-            val rep = Notes.repOf(q)
+            // 되풀이 조건으로 좁힌다. 지울 때는 "주말 알람"도 주말마다 울리는 알람으로 본다.
+            val rep = Notes.repOf(q).let { if (it == 0 && q.contains("주말")) 3 else it }
             if (rep > 0) { sel = sel.filter { it.rep == rep }; narrowed = true }
             else if (Regex("되풀이|반복").containsMatchIn(q)) { sel = sel.filter { it.rep > 0 }; narrowed = true }
         }

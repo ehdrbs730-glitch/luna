@@ -57,6 +57,15 @@ object Brain {
     private class AskTo(val name: String, val sms: Boolean, val time: Long)
     private var askTo: AskTo? = null
 
+    /** 대화 번호. 대화가 시작·종료·취소될 때마다 바뀐다. */
+    private val session = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * 대화가 시작·종료·취소될 때 부른다. 물어 둔 "누구에게 뭐라고 보낼까요?"와 보내려던 초안을 함께 버려서,
+     * 다음 대화의 말("7시 알람 맞춰 줘", "응")이 지난 대화의 메시지로 나가지 않게 한다.
+     */
+    fun dropPending() { synchronized(session) { session.incrementAndGet(); draft = null; askTo = null } }
+
     private val listWord = Regex("메모|기억해 ?(줘|둬|놔)|할 ?일|투두|장 ?볼 ?(거|것)|장보기|쇼핑 ?(목록|리스트)|살 ?(거|것)")
 
     val history = ArrayList<Gemini.Turn>()
@@ -280,11 +289,13 @@ object Brain {
             if (raw.isNotBlank()) Store.log(ctx, "⚠️ 메시지 초안 · AI가 보내기 부탁으로 보지 않아서 직접 만들었어요")
             msg = loc.second
             spoken = loc.first
-            to = targets.firstOrNull { t -> t.name == spoken || t.name.contains(spoken) || Prefs(ctx).roomFor(t.name)?.aliases()?.contains(spoken) == true }?.name ?: ""
+            to = pickTarget(ctx, targets, spoken, true)
         } else {
             if (raw.isNotBlank()) Store.log(ctx, "⚠️ 메시지 초안 · 알아듣지 못함 · " + raw.replace(Regex("\\s+"), " ").take(80))
             return null
         }
+        // 말한 이름과 똑같은 대화가 있으면 그쪽이 먼저다 (AI가 비슷한 이름의 다른 사람을 골랐더라도)
+        if (spoken.isNotBlank()) pickTarget(ctx, targets, spoken, false).let { if (it.isNotBlank()) to = it }
         if (msg.isBlank() && spoken.isNotBlank() && prev == null) {
             draft = null
             askTo = AskTo(spoken, q.contains("문자"), System.currentTimeMillis())
@@ -567,6 +578,22 @@ object Brain {
         return !talkOnly && Regex("(보낼|전송할|켤|끌|열|맞출|바꿀|찍을|걸|틀|지울|저장할|등록할|예약할|실행할|닫을|해 ?드릴|켜 ?드릴|꺼 ?드릴|열어 ?드릴|보내 ?드릴|맞춰 ?드릴|틀어 ?드릴)게요").containsMatchIn(a)
     }
 
+    /**
+     * 말한 이름으로 답장할 대화를 고른다. 이름이 똑같은 것 → 등록한 부르는 이름이 똑같은 것(하나뿐일 때) 순서.
+     * loose이면 이름의 일부만 맞는 것도 받되, 그런 대화가 하나뿐일 때만. 못 고르면 빈 문자열.
+     */
+    private fun pickTarget(ctx: Context, targets: List<NotifListener.Target>, spoken: String, loose: Boolean): String {
+        val s = spoken.replace(" ", "")
+        if (s.isBlank()) return ""
+        targets.firstOrNull { it.name.replace(" ", "") == s }?.let { return it.name }
+        val pr = Prefs(ctx)
+        val al = targets.filter { t -> pr.roomFor(t.name)?.aliases()?.any { it.replace(" ", "") == s } == true }
+        if (al.size == 1) return al[0].name
+        if (!loose || al.size > 1) return ""
+        val part = targets.filter { it.name.replace(" ", "").contains(s) }
+        return if (part.size == 1) part[0].name else ""
+    }
+
     /** 만들어 둔 초안을 실제로 보낸다 (또는 보내는 화면을 연다). */
     private fun sendDraft(ctx: Context, d: Draft): String {
         if (d.kakaoFirst) {
@@ -580,20 +607,31 @@ object Brain {
             return "문자 화면을 열게요. ${d.message}, 라고 적어 뒀으니 보내기 버튼만 눌러 주세요."
         }
         if (!Actions.beginSave()) return "취소했어요."
-        return if (NotifListener.send(ctx, d.to, d.message)) "${d.to}에게, ${d.message}, 라고 보냈어요."
+        return if (NotifListener.send(ctx, d.to, d.message)) d.to + (if (d.to.endsWith("방")) "에" else "에게") + ", ${d.message}, 라고 보냈어요."
         else "보내지 못했어요. ${d.to}의 알림이 사라져서 그래요. 새 메시지가 오면 다시 답장할 수 있어요."
     }
 
     /** 설정에서 '보내기 전에 물어보기'를 꺼 두었으면, 초안이 만들어지자마자 보낸다. */
+    /**
+     * 설정에서 '보내기 전에 물어보기'를 꺼 두었을 때, 처음 한 말 그대로 바로 보내도 되는지 본다.
+     * 알림 답장으로 실제 전송되는 경우는 엄격하게: 말에서 받는 사람 자리("○○한테")에 온 이름이
+     * 답장할 수 있는 대화 가운데 정확히 하나의 이름(또는 등록한 부르는 이름)과 같고, 말한 앱(카톡·문자)도 맞을 때만.
+     * 하나라도 어긋나면 평소처럼 "~라고 보낼까요?" 하고 묻는다. 뒤이은 대답이나 고쳐 말하기에는 쓰지 않는다.
+     */
     private fun autoSend(ctx: Context, q: String, r: String?): String? {
         val d = draft
         if (r == null || d == null || Prefs(ctx).sendAsk) return r
-        // 알림으로 바로 보내는 경우에는, 받는 사람 이름(또는 등록한 부르는 이름)을 사용자가 직접 말했을 때만 묻지 않고 보낸다.
-        // 이름이 비슷한 다른 사람에게 잘못 가는 일을 막는다.
         if (!d.kakaoFirst && d.number.isBlank()) {
-            val qs = q.replace(" ", "")
-            val names = listOf(d.to) + (Prefs(ctx).roomFor(d.to)?.aliases() ?: emptyList())
-            if (names.none { it.isNotBlank() && qs.contains(it.replace(" ", "")) }) return r
+            val who = (localParse(q)?.first ?: return r).replace(" ", "")
+            if (who.isBlank()) return r
+            val pr = Prefs(ctx)
+            val hit = NotifListener.replyTargets().filter { t ->
+                val room = pr.roomFor(t.name)
+                (listOf(t.name) + (if (room != null) room.aliases() + room.key else emptyList())).any { it.replace(" ", "") == who }
+            }
+            if (hit.size != 1 || hit[0].name != d.to) return r
+            if (q.contains("문자") && hit[0].app != "문자") return r
+            if (Regex("카톡|카카오|톡으로|톡 ").containsMatchIn(q) && hit[0].app != "카카오톡") return r
         }
         draft = null
         return sendDraft(ctx, d)
@@ -637,6 +675,14 @@ object Brain {
 
     /** 사용자의 말에 대한 대답. 백그라운드 스레드에서 호출. */
     fun reply(ctx: Context, said: String): String {
+        val s0 = session.get()
+        val r = reply0(ctx, said)
+        // 대답을 만드는 동안 대화가 끝났거나 바뀌었으면, 이 늦은 대답이 남긴 초안·질문은 버린다
+        if (session.get() != s0) synchronized(session) { draft = null; askTo = null }
+        return r
+    }
+
+    private fun reply0(ctx: Context, said: String): String {
         val pr = Prefs(ctx)
         var q = said.trim()
         val call = Regex("^(헤이 ?)?" + Regex.escape(pr.lunaName) + "(야|아)?[,. ]+")
@@ -659,7 +705,8 @@ object Brain {
         askTo = null
         if (at != null && now - at.time < 2 * 60_000L) {
             if (no.matches(q) || Regex("^(됐어|그만|아니다|안 ?보내)").containsMatchIn(q)) return "알겠어요. 보내지 않을게요."
-            val r = autoSend(ctx, at.name, makeDraft(ctx, at.name + "한테 " + (if (at.sms) "문자로" else "카톡으로") + " 이렇게 보내 줘: " + q, null))
+            // 뒤이은 대답으로 만든 메시지는 반드시 확인을 거친다
+            val r = makeDraft(ctx, at.name + "한테 " + (if (at.sms) "문자로" else "카톡으로") + " 이렇게 보내 줘: " + q, null)
             return r ?: "보낼 문장을 만들지 못했어요. 다시 말해 주세요."
         }
 
@@ -668,7 +715,7 @@ object Brain {
         if (d != null && now - d.time < 3 * 60_000L) {
             if (isYes(q)) { draft = null; return sendDraft(ctx, d) }
             if (no.matches(q)) { draft = null; return "알겠어요. 보내지 않았어요." }
-            val again = autoSend(ctx, q + " " + d.to, makeDraft(ctx, q, d))
+            val again = makeDraft(ctx, q, d)      // 고쳐 말한 것도 확인을 거친다
             if (again != null) return again
             draft = null
         } else draft = null

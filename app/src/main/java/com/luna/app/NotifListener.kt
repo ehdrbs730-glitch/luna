@@ -32,7 +32,10 @@ class NotifListener : NotificationListenerService() {
             }
         }
 
-        private fun remember(t: Target) {
+        /** 검사용: 실제 전송 대신 불린다 (앱에서는 항상 null) */
+        @Volatile var sendHook: ((Target, String) -> Boolean)? = null
+
+        fun remember(t: Target) {
             synchronized(targets) {
                 targets.remove(t.name)
                 targets[t.name] = t
@@ -49,6 +52,7 @@ class NotifListener : NotificationListenerService() {
         /** name 대화에 text를 보낸다. 성공하면 true. */
         fun send(ctx: Context, name: String, text: String): Boolean {
             val t = synchronized(targets) { targets[name] } ?: return false
+            sendHook?.let { return it(t, text) }
             val ris = t.action.remoteInputs ?: return false
             return try {
                 val i = Intent()

@@ -332,6 +332,7 @@ class WakeService : Service() {
     private fun startTalk() {
         talkGen++
         Actions.dropDelete()          // 새 대화: 지난 대화에서 물어 둔 삭제는 버린다
+        Brain.dropPending()           // 물어 둔 "뭐라고 보낼까요?"와 초안도 버린다
         halt()
         talkRounds = 0
         Speaker.init(this)
@@ -375,6 +376,7 @@ class WakeService : Service() {
         if (talk == 0 && cmdSr == null) return
         talkGen++
         Actions.dropDelete()          // 대화가 끝나면 물어 둔 삭제도 버린다
+        Brain.dropPending()
         gate?.cancel(); gate = null       // 아직 저장을 시작하지 않은 요청은 저장하지 못하게 막는다
         talk = 0
         try { focusReq?.let { (getSystemService(Context.AUDIO_SERVICE) as AudioManager).abandonAudioFocusRequest(it) } } catch (e: Exception) { }

@@ -125,6 +125,7 @@ class ListenActivity : Activity() {
         afterLaunch = null
         afterClose = false
         Actions.dropDelete()      // 물어 둔 "모두 지울까요?"도 이 대화의 것이므로 함께 버린다
+        Brain.dropPending()       // 물어 둔 "뭐라고 보낼까요?"와 보내려던 초안도 버린다
         // 기다리던 앱 열기(잠금 해제 대기 포함)도 이 요청의 것이므로 함께 버린다
         pendingLaunch = null
         waitingUnlock = false

@@ -1,7 +1,10 @@
 name: luna-build
 on:
   push:
-    paths: ['luna.zip', '.github/workflows/build.yml']
+    branches: [main]
+    paths: ['app/**', '*.kts', 'gradle.properties', '.github/workflows/build.yml']
+  pull_request:
+    paths: ['app/**', '*.kts', 'gradle.properties', '.github/workflows/build.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -17,25 +20,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.3'
-      - name: unzip
-        run: unzip -q -o luna.zip -d src
       - name: build-apk
-        working-directory: src
         run: |
           set -o pipefail
-          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee ../build.log
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee /tmp/build.log
+      # 아래 두 단계는 main에 들어간 것만: 검토 중인 PR은 빌드만 확인하고 배포하지 않는다
       - name: save-log
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         run: |
-          cp build.log /tmp/build.log 2>/dev/null || echo "no build.log" > /tmp/build.log
+          [ -f /tmp/build.log ] || echo "no build.log" > /tmp/build.log
           cd /tmp && rm -rf logs && mkdir logs && cd logs && git init -q
           cp /tmp/build.log . && echo "${{ job.status }}" > result.txt
           git -c user.name=luna-bot -c user.email=bot@luna add . && git -c user.name=luna-bot -c user.email=bot@luna commit -qm "build ${{ github.run_number }}"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" HEAD:logs
       - name: release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp src/app/build/outputs/apk/debug/app-debug.apk luna.apk
+          cp app/build/outputs/apk/debug/app-debug.apk luna.apk
           gh release delete latest -y --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
           gh release create latest luna.apk --repo "$GITHUB_REPOSITORY" -t "Luna latest" -n "build ${{ github.run_number }}"
